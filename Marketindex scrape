@@ -1,0 +1,360 @@
+"""
+ASX Director Transactions Scraper - Full ASX Coverage
+Scrapes director transactions for all ASX-listed companies.
+Handles Cloudflare blocks by restarting browser.
+Saves progress to resume if interrupted.
+Updated: Switched to Chrome browser for better compatibility, added more stealth options, increased wait times for reliability.
+"""
+
+import os
+import time
+import random
+import shutil
+import pandas as pd
+from datetime import datetime
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import (
+    NoSuchElementException,
+    TimeoutException,
+    WebDriverException,
+    StaleElementReferenceException
+)
+from selenium.webdriver.chrome.service import Service
+from webdriver_manager.chrome import ChromeDriverManager
+
+# =========================
+# SETTINGS
+# =========================
+CODES_FILE = os.path.join(os.path.expanduser("~"), "Desktop", "asx_codes.txt")
+OUT_FILE = os.path.join(os.path.expanduser("~"), "Desktop", "market_index.csv")
+PROGRESS_FILE = os.path.join(os.path.expanduser("~"), "Desktop", "scraper_progress.txt")
+
+# Delays (seconds)
+MIN_DELAY = 5  # Increased min delay for better anti-detection
+MAX_DELAY = 10  # Increased max delay
+BLOCK_WAIT = 120  # Increased wait on block
+
+# How many codes to scrape before restarting browser (prevents memory issues)
+RESTART_EVERY = 30  # Reduced to restart more often
+
+# Headless mode (set to True to run without visible browser window)
+HEADLESS = False
+
+# =========================
+# FUNCTIONS
+# =========================
+
+def log(msg):
+    """Print timestamped log message."""
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+
+def load_codes():
+    """Load ASX codes from file."""
+    if not os.path.exists(CODES_FILE):
+        log(f"Error: {CODES_FILE} not found. Please create this file with ASX codes, one per line.")
+        return []
+    
+    with open(CODES_FILE, 'r') as f:
+        return [line.strip() for line in f if line.strip()]
+
+def load_progress():
+    """Load set of already-scraped codes."""
+    if os.path.exists(PROGRESS_FILE):
+        with open(PROGRESS_FILE, 'r') as f:
+            return set(line.strip() for line in f if line.strip())
+    return set()
+
+def save_progress(code):
+    """Mark a code as completed."""
+    with open(PROGRESS_FILE, 'a') as f:
+        f.write(code + '\n')
+
+def build_driver():
+    """Create fresh Chrome browser instance with enhanced stealth."""
+    try:
+        # Use webdriver-manager to handle Chrome driver
+        service = Service(ChromeDriverManager().install())
+        opts = webdriver.ChromeOptions()
+        opts.add_argument("--window-size=1920,1080")
+        opts.add_argument("--disable-application-cache")
+        opts.add_argument("--disable-blink-features=AutomationControlled")
+        opts.add_argument("--no-sandbox")
+        opts.add_argument("--disable-dev-shm-usage")
+        opts.add_argument("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+        opts.add_experimental_option("excludeSwitches", ["enable-automation"])
+        opts.add_experimental_option('useAutomationExtension', False)
+        if HEADLESS:
+            opts.add_argument("--headless=new")
+        driver = webdriver.Chrome(service=service, options=opts)
+        driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+        return driver
+    except Exception as e:
+        log(f"Error creating driver: {e}")
+        log("Please ensure Google Chrome is installed and webdriver-manager is up to date.")
+        return None
+
+def is_blocked(driver):
+    """Check if we're blocked by Cloudflare or similar."""
+    try:
+        title = (driver.title or "").lower()
+        if "just a moment" in title or "attention required" in title:
+            return True
+        page = driver.page_source.lower()
+        if "cloudflare" in page and ("challenge" in page or "blocked" in page):
+            return True
+    except:
+        pass
+    return False
+
+def scrape_one_code(driver, code):
+    """
+    Scrape director transactions for one stock code.
+    Returns: (success, dataframe or error message)
+    """
+    code = code.strip().upper()
+    url = f"https://www.marketindex.com.au/asx/{code}"
+    try:
+        driver.get(url)
+        
+        wait = WebDriverWait(driver, 20)  # Increased timeout
+        
+        # Wait for page to load and check for block
+        wait.until(EC.presence_of_element_located((By.TAG_NAME, "body")))
+        if is_blocked(driver):
+            return (False, "BLOCKED")
+            
+        # Check if page loaded (look for company name or error)
+        if "Page Not Found" in driver.page_source or "404" in driver.title:
+            log(" -> Page not found")
+            return (True, pd.DataFrame())  # Code doesn't exist, skip
+        
+        # Try to find Director Transactions section
+        try:
+            h2_xpath = "//h2[contains(text(),'Director Transactions')]"
+            h2 = wait.until(EC.presence_of_element_located((By.XPATH, h2_xpath)))
+            driver.execute_script('arguments[0].scrollIntoView({block: "center"});', h2)
+            time.sleep(1)
+        except TimeoutException:
+            # No director transactions section for this company
+            log(" -> No Director Transactions section found")
+            return (True, pd.DataFrame())
+        
+        # Get the table
+        try:
+            table_xpath = "//h2[contains(text(),'Director Transactions')]/following::table[1]"
+            table = wait.until(EC.presence_of_element_located((By.XPATH, table_xpath)))
+        except TimeoutException:
+            log(" -> Table not found")
+            return (True, pd.DataFrame())
+        
+        # Click Show All if present
+        try:
+            show_all_xpath = "//h2[contains(text(),'Director Transactions')]/following::*[contains(text(),'Show All') and (self::a or self::span)][1]"
+            show_all = wait.until(EC.element_to_be_clickable((By.XPATH, show_all_xpath)))
+            
+            # Get initial row count
+            initial_rows = len(table.find_elements(By.XPATH, ".//tbody/tr"))
+            log(f" -> Initial rows: {initial_rows}")
+            
+            # Click using JS
+            driver.execute_script('arguments[0].click();', show_all)
+            
+            # Wait for table to update with more rows (increased patience)
+            def table_expanded(d):
+                try:
+                    new_table = d.find_element(By.XPATH, table_xpath)
+                    new_rows = len(new_table.find_elements(By.XPATH, ".//tbody/tr"))
+                    return new_rows > initial_rows + 10  # Wait for significant increase
+                except StaleElementReferenceException:
+                    return False
+            
+            wait.until(table_expanded)
+            time.sleep(2)  # Extra buffer
+            
+            # Re-locate table after update
+            table = driver.find_element(By.XPATH, table_xpath)
+            
+            log(" -> Show All clicked and table expanded")
+        except (NoSuchElementException, TimeoutException):
+            log(" -> No Show All button or click timed out - proceeding with current table")
+        
+        # Get all rows
+        rows = table.find_elements(By.XPATH, './/tbody/tr')
+        data = []
+        for row in rows:
+            try:
+                cells = [td.text.strip() for td in row.find_elements(By.TAG_NAME, 'td')]
+                if len(cells) >= 7 and cells[0]:  # Skip empty/invalid rows
+                    data.append({
+                        'Date': cells[0],
+                        'Stock': code,
+                        'Director': cells[1],
+                        'Type': cells[2],
+                        'Amount': cells[3],
+                        'Price': cells[4],
+                        'Value': cells[5],
+                        'Notes': cells[6]
+                    })
+            except StaleElementReferenceException:
+                continue
+        
+        df = pd.DataFrame(data)
+        log(f" -> Total rows scraped: {len(df)}")
+        return (True, df)
+        
+    except WebDriverException as e:
+        return (False, f"WebDriver error: {str(e)[:100]}")
+    except Exception as e:
+        return (False, f"Error: {str(e)[:100]}")
+
+def save_data(df):
+    """Append data to CSV file."""
+    if df.empty:
+        return
+    if os.path.exists(OUT_FILE):
+        df.to_csv(OUT_FILE, mode='a', header=False, index=False)
+    else:
+        df.to_csv(OUT_FILE, index=False)
+
+def create_sample_codes_file():
+    """Create a sample asx_codes.txt file if it doesn't exist."""
+    if not os.path.exists(CODES_FILE):
+        sample_codes = [
+            "MIN", "BHP", "CBA", "ANZ", "NAB", "WBC", "RIO", "WDS", "MQG", "CSL", "WOW"
+        ]
+        with open(CODES_FILE, 'w') as f:
+            for code in sample_codes:
+                f.write(code + '\n')
+        log(f"Created sample {CODES_FILE} with 11 ASX codes (added MIN for testing). Please replace with full list if needed.")
+
+def main():
+    """Main scraper loop."""
+    log("=" * 60)
+    log("ASX Director Transactions Scraper - Updated Version")
+    log("=" * 60)
+    
+    # Create sample codes file if needed
+    create_sample_codes_file()
+    
+    # Load codes and progress
+    all_codes = load_codes()
+    if not all_codes:
+        log("No codes to scrape. Exiting.")
+        return
+        
+    completed = load_progress()
+    remaining = [c for c in all_codes if c not in completed]
+    
+    log(f"Total codes: {len(all_codes)}")
+    log(f"Already completed: {len(completed)}")
+    log(f"Remaining: {len(remaining)}")
+    log(f"Output file: {OUT_FILE}")
+    log("=" * 60)
+    
+    if not remaining:
+        log("All codes already scraped!")
+        return
+    
+    driver = None
+    codes_since_restart = 0
+    consecutive_blocks = 0
+    
+    try:
+        driver = build_driver()
+        if not driver:
+            log("Failed to create browser driver. Exiting.")
+            return
+            
+        for i, code in enumerate(remaining):
+            # Progress update
+            log(f"[{i+1}/{len(remaining)}] Scraping {code}...")
+            
+            # Scrape
+            success, result = scrape_one_code(driver, code)
+            
+            if success:
+                consecutive_blocks = 0
+                if isinstance(result, pd.DataFrame) and not result.empty:
+                    save_data(result)
+                    log(f" -> {len(result)} transactions saved")
+                else:
+                    log(f" -> No transactions")
+                save_progress(code)
+                codes_since_restart += 1
+            else:
+                if result == "BLOCKED":
+                    consecutive_blocks += 1
+                    log(f" -> BLOCKED! (attempt {consecutive_blocks})")
+                    # Close browser, wait, restart
+                    log(f" -> Restarting browser and waiting {BLOCK_WAIT}s...")
+                    try:
+                        driver.quit()
+                    except:
+                        pass
+                    # Clear Chrome data
+                    chrome_cache = os.path.join(
+                        os.environ.get('LOCALAPPDATA', ''),
+                        'Google', 'Chrome', 'User Data', 'Default', 'Cache'
+                    )
+                    try:
+                        if os.path.exists(chrome_cache):
+                            shutil.rmtree(chrome_cache, ignore_errors=True)
+                    except:
+                        pass
+                    time.sleep(BLOCK_WAIT)
+                    driver = build_driver()
+                    if not driver:
+                        log("Failed to restart browser. Exiting.")
+                        return
+                    codes_since_restart = 0
+                    # If blocked too many times in a row, wait longer
+                    if consecutive_blocks >= 3:
+                        log(f" -> Multiple blocks, waiting {BLOCK_WAIT * 2}s...")
+                        time.sleep(BLOCK_WAIT * 2)
+                        consecutive_blocks = 0
+                else:
+                    log(f" -> Error: {result}")
+                    # Still mark as done to avoid infinite retry
+                    save_progress(code)
+            
+            # Periodic browser restart to prevent memory issues
+            if codes_since_restart >= RESTART_EVERY:
+                log(" -> Restarting browser (periodic)...")
+                try:
+                    driver.quit()
+                except:
+                    pass
+                time.sleep(10)  # Increased rest time
+                driver = build_driver()
+                if not driver:
+                    log("Failed to restart browser. Exiting.")
+                    return
+                codes_since_restart = 0
+            
+            # Random delay between requests
+            delay = random.uniform(MIN_DELAY, MAX_DELAY)
+            time.sleep(delay)
+            
+    except KeyboardInterrupt:
+        log("\nInterrupted by user. Progress saved.")
+    except Exception as e:
+        log(f"\nFatal error: {e}")
+    finally:
+        if driver:
+            try:
+                driver.quit()
+            except:
+                pass
+    
+    # Final stats
+    completed = load_progress()
+    log("=" * 60)
+    log(f"Completed: {len(completed)}/{len(all_codes)} codes")
+    log(f"Results saved to: {OUT_FILE}")
+    log("Run again to resume from where you left off.")
+
+if __name__ == "__main__":
+    main()
